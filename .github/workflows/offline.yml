@@ -1,0 +1,37 @@
+name: Offline Windows installer
+on:
+  push:
+    branches: [main]
+    paths: ['offline/**', '.github/workflows/offline.yml', 'desktop/src/services/vault.ts', 'desktop/src/services/storage.ts', 'desktop/src/services/totp.ts', 'desktop/src/services/instance.ts']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: offline
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - run: bun install --frozen-lockfile
+      - run: bun test
+      - name: Build per-user installer
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
+          bun run build:windows
+      - name: Install and exercise the packaged app
+        run: |
+          $setup = Get-Item dist/*-Setup.exe
+          $proc = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -PassThru -Wait
+          if ($proc.ExitCode -ne 0) { throw 'Installation failed' }
+          bun verify.ts "$env:LOCALAPPDATA\Programs\Riot 2FA Offline\Riot 2FA Offline.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: offline-windows-installer
+          path: offline/dist/*-Setup.exe
+          if-no-files-found: error
+          compression-level: 0

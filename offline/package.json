@@ -1,0 +1,19 @@
+{
+  "name": "riot-2fa-offline",
+  "version": "0.3.0",
+  "private": true,
+  "scripts": {
+    "start": "bun main.tsx",
+    "build:windows": "bun build-windows.ts",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@gpuix/react": "0.11.0",
+    "react": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.4",
+    "@types/react": "19.3.3",
+    "typescript": "7.0.2"
+  }
+}

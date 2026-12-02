@@ -1,0 +1,1 @@
+{ "compilerOptions": { "jsx": "react-jsx", "jsxImportSource": "@gpuix/react", "strict": true, "module": "preserve", "target": "ESNext", "types": ["bun"], "skipLibCheck": true } }
