@@ -8,6 +8,12 @@ rmSync(stage, { recursive: true, force: true }); mkdirSync(stage, { recursive: t
 const result = Bun.spawnSync(['bun', 'build', '--compile', '--target=bun-windows-x64', '--no-compile-autoload-dotenv', '--no-compile-autoload-bunfig', ...(process.platform === 'win32' ? ['--windows-hide-console', '--windows-title=Riot 2FA Offline'] : []), '--define', 'process.env.OFFLINE_PACKAGED="yes"', 'main.tsx', '--outfile', `${stage}/Riot 2FA Offline.exe`], { stdout: 'inherit', stderr: 'inherit' })
 if (result.exitCode) process.exit(result.exitCode)
 cpSync('node_modules/@gpuix/native-win32-x64-msvc/gpuix-native.win32-x64-msvc.node', `${stage}/gpuix.node`)
+if (process.platform === 'win32') {
+  const vswhere = join(process.env['ProgramFiles(x86)']!, 'Microsoft Visual Studio', 'Installer', 'vswhere.exe')
+  const dll = Bun.spawnSync([vswhere, '-latest', '-products', '*', '-find', 'VC\\Redist\\MSVC\\**\\x64\\Microsoft.VC*.CRT\\vcruntime140.dll']).stdout.toString().trim().split(/\r?\n/)[0]
+  if (!dll) throw new Error('Install the Visual C++ x64 redistributable build files.')
+  cpSync(dll, `${stage}/vcruntime140.dll`)
+}
 cpSync('../desktop/assets', `${stage}/assets`, { recursive: true })
 cpSync('../LICENSE', `${stage}/LICENSE.txt`)
 for (const pkg of ['@gpuix/native', '@gpuix/react', 'react', 'react-reconciler', 'scheduler', 'eventsource-parser', 'zod']) {

@@ -30,7 +30,7 @@ export class Updates {
   constructor(private changed: () => void) {}
   private set(state: UpdateState) { this.state = state; this.changed() }
   async check() {
-    if (!['idle', 'current', 'error'].includes(this.state.phase)) return
+    if (['checking', 'downloading', 'installing'].includes(this.state.phase)) return
     this.set({ phase: 'checking' })
     try {
       const response = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=100`, { redirect: 'error', signal: AbortSignal.timeout(12000) })

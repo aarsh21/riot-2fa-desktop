@@ -17,5 +17,7 @@ test('offline check failure can retry; overlapping checks share one request', as
     const updater = new Updates(() => {})
     await Promise.all([updater.check(), updater.check()]); expect(updater.state.phase).toBe('error'); expect(net).toHaveBeenCalledTimes(1)
     await updater.check(); expect(updater.state.phase).toBe('available')
+    net.mockResolvedValueOnce(Response.json([]))
+    await updater.check(); expect(updater.state.phase).toBe('current') // A withdrawn release stops being offered.
   } finally { net.mockRestore() }
 })

@@ -1,7 +1,7 @@
 Unicode true
 !include MUI2.nsh
 Name "Riot 2FA Offline"
-OutFile "dist/Riot-2FA-Offline-${VERSION}-Setup.exe"
+OutFile "dist\Riot-2FA-Offline-${VERSION}-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Riot 2FA Offline"
 RequestExecutionLevel user
 SetCompressor lzma
@@ -13,7 +13,7 @@ SetCompressor lzma
 !insertmacro MUI_LANGUAGE "English"
 Section
   SetOutPath "$INSTDIR"
-  File /r "dist/app/*"
+  File /r "dist\app\*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\Riot 2FA Offline.lnk" "$INSTDIR\Riot 2FA Offline.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Riot2FAOffline" "DisplayName" "Riot 2FA Offline"
@@ -25,6 +25,7 @@ Section "Uninstall"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Riot2FAOffline"
   Delete "$INSTDIR\Riot 2FA Offline.exe"
   Delete "$INSTDIR\gpuix.node"
+  Delete "$INSTDIR\vcruntime140.dll"
   Delete "$INSTDIR\LICENSE.txt"
   RMDir /r "$INSTDIR\assets"
   RMDir /r "$INSTDIR\licenses"
