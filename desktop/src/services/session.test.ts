@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { AccountService } from '../service'
 import { Vault } from './vault'
 import { BrowserLogin } from './browser'
+import * as platform from './platform'
 import { mintToken } from './riot'
 import { accountId, extractSecret, totp } from './totp'
 import type { SavedAccount } from './storage'
@@ -33,6 +34,34 @@ function browser(puuid = 'primary') {
 }
 const qr = { url: 'https://authenticate.riotgames.com/?suuid=12345678-test&cluster=eu1' }
 afterEach(() => { for (const s of services.splice(0)) s.close(); for (const s of spies.splice(0)) s.mockRestore(); for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }) })
+
+test('stale push deliveries never prompt and a request that ages out cannot submit a response', async () => {
+  let now = 1800000000000
+  spies.push(spyOn(Date, 'now').mockImplementation(() => now))
+  const notify = spyOn(platform, 'notifySignIn').mockResolvedValue(); spies.push(notify)
+  const { service } = setup(), calls = network(() => { throw new Error('Unexpected network call') })
+  const raw = { puuid: 'primary', suuid: 'synthetic', cluster: 'test' }
+  service['onPush']({ ...raw, attempted_at: String(now - 180001) })
+  expect(service.state.requests).toHaveLength(0); expect(notify).not.toHaveBeenCalled()
+  service['onPush']({ ...raw, attempted_at: String(now - 179999) })
+  expect(service.state.requests).toHaveLength(1)
+  now += 2
+  await expect(service.call('respond', { requestId: raw.suuid, approve: true })).rejects.toThrow('expired')
+  expect(service.state.requests).toHaveLength(0); expect(calls).toHaveLength(0)
+})
+
+test('missing and future push timestamps cannot leave a prompt open indefinitely', async () => {
+  let now = 1800000000000
+  spies.push(spyOn(Date, 'now').mockImplementation(() => now), spyOn(platform, 'notifySignIn').mockResolvedValue())
+  const { service } = setup(), calls = network(() => { throw new Error('Unexpected network call') })
+  for (const [i, attempted_at] of [undefined, 'invalid', now + 3600000].entries()) {
+    service['onPush']({ puuid: 'primary', suuid: String(i), cluster: 'test', attempted_at })
+  }
+  expect(service.state.requests).toHaveLength(3)
+  now += 180001
+  for (const pending of service.state.requests) await expect(service.call('respond', { requestId: pending.id, approve: false })).rejects.toThrow('expired')
+  expect(service.state.requests).toHaveLength(0); expect(calls).toHaveLength(0)
+})
 
 test('RSO cookie rotation is retained, deleted cookies removed and unrelated cookies excluded', async () => {
   const token = jwt()

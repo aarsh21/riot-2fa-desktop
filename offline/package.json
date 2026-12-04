@@ -5,7 +5,8 @@
   "scripts": {
     "start": "bun main.tsx",
     "build:windows": "bun build-windows.ts",
-    "test": "bun test"
+    "test": "bun test",
+    "verify": "bun verify.ts"
   },
   "dependencies": {
     "@gpuix/react": "0.11.0",

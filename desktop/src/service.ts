@@ -14,7 +14,13 @@ export type Account = { id: string; name: string; code: string | null; qrEnabled
 export type LoginRequest = { id: string; accountId: string; name: string; time: number | string | null; location: string; demo?: boolean }
 export type State = { accounts: Account[]; requests: LoginRequest[]; remaining: number; pushStatus: string; demo: boolean; dark: boolean; storagePath: string; error: string | null; snapshotsEnabled: boolean; snapshotStatus: string; snapshot: (SnapshotEvent & { id: string }) | null }
 export type Result = { message?: string; url?: string; confirmation?: string; name?: string; location?: string }
-type PendingRequest = LoginRequest & { raw?: Record<string, unknown>; busy?: boolean }
+type PendingRequest = LoginRequest & { raw?: Record<string, unknown>; expires?: number }
+const pushLifetime = 180_000 // Upstream discards queued notifications older than three minutes.
+function pushExpiry(attemptedAt: unknown, received: number) {
+  const timestamp = typeof attemptedAt === 'string' && /^\d+$/.test(attemptedAt) ? Number(attemptedAt) : attemptedAt
+  // Unknown timestamps are bounded by receipt time; clock skew cannot extend a prompt.
+  return (typeof timestamp === 'number' && Number.isFinite(timestamp) ? Math.min(received, timestamp) : received) + pushLifetime
+}
 type QrConfirmation = { accountId: string; suuid: string; cluster: string; expires: number }
 
 async function loginStep<T>(label: string, action: () => Promise<T>): Promise<T> {
@@ -64,7 +70,10 @@ export class AccountService {
       this.requests.set('demo-request', { id: 'demo-request', accountId: accountId(this.accounts[0]!), name: 'alex#EUW', time: Date.now(), location: 'Demo request', demo: true })
     }
     this.state = this.snapshot()
-    this.timer = setInterval(() => this.emit(), 1000)
+    this.timer = setInterval(() => {
+      for (const [id, request] of this.requests) if (request.expires !== undefined && Date.now() >= request.expires) this.requests.delete(id)
+      this.emit()
+    }, 1000)
     if (!demo && live) {
       try {
         this.snapshotsEnabled = readJson<{ snapshotsEnabled?: boolean }>(join(directory, 'preferences.json'), {}).snapshotsEnabled === true
@@ -84,7 +93,7 @@ export class AccountService {
   private snapshot(): State {
     return {
       accounts: this.accounts.map(account => { let code: string | null = null; try { code = totp(account.seed) } catch {} return { id: accountId(account), name: account.name, code, qrEnabled: Boolean(account.puuid || account.sso?.ssid || account.access_token), session: account.sessionExpired ? 'expired' : !account.sso?.ssid && !account.access_token ? 'local' : riot.tokenValid(account.access_token) ? 'connected' : 'saved', verification: account.verification || 'unknown', verifiedAt: account.verifiedAt } }),
-      requests: [...this.requests.values()].map(({ raw, busy, ...request }) => request), remaining: 30 - Math.floor(Date.now() / 1000) % 30,
+      requests: [...this.requests.values()].map(({ raw, expires, ...request }) => request), remaining: 30 - Math.floor(Date.now() / 1000) % 30,
       pushStatus: this.pushStatus, demo: this.demo, dark: this.themeDark, storagePath: this.demo ? 'In-memory demo' : this.directory, error: this.error,
       snapshotsEnabled: this.snapshotsEnabled, snapshotStatus: this.snapshotStatus, snapshot: this.latestSnapshot,
     }
@@ -317,14 +326,18 @@ export class AccountService {
   private onPush(raw: Record<string, unknown>) {
     const account = this.accounts.find(a => a.puuid && a.puuid === raw.puuid)
     if (!account || typeof raw.suuid !== 'string' || typeof raw.cluster !== 'string') return
-    if (this.requests.has(raw.suuid)) return
+    const now = Date.now(), expires = pushExpiry(raw.attempted_at, now)
+    if (now >= expires || this.requests.has(raw.suuid)) return
     const lat = raw.geolocation_latitude, lon = raw.geolocation_longitude
-    this.requests.set(raw.suuid, { id: raw.suuid, accountId: accountId(account), name: account.name, time: typeof raw.attempted_at === 'number' || typeof raw.attempted_at === 'string' ? raw.attempted_at : null, location: lat != null && lon != null ? `${lat}, ${lon}` : 'Location unavailable', raw })
+    this.requests.set(raw.suuid, { id: raw.suuid, accountId: accountId(account), name: account.name, time: typeof raw.attempted_at === 'number' || typeof raw.attempted_at === 'string' ? raw.attempted_at : null, location: lat != null && lon != null ? `${lat}, ${lon}` : 'Location unavailable', raw, expires })
     void notifySignIn(account.name); this.emit()
   }
   private async respond(id: string, approve: boolean): Promise<Result> {
     const request = this.requests.get(id)
-    if (!request) throw new riot.ServiceError('This request was already handled.')
+    if (!request || request.expires !== undefined && Date.now() >= request.expires) {
+      this.requests.delete(id)
+      throw new riot.ServiceError('This request expired or was already handled. Start a new sign-in if needed.')
+    }
     const account = this.account(request.accountId)
     if (!this.demo) await riot.respondToMfa(request.raw!, account.seed, approve)
     this.requests.delete(id)

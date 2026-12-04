@@ -21,7 +21,8 @@ const capture = async (name: string) => {
   await Bun.sleep(250)
   if (process.platform === 'linux') {
     const id = execFileSync('xdotool', ['search', '--onlyvisible', '--name', '^Riot 2FA Offline$'], { encoding: 'utf8' }).trim().split('\n').pop()!
-    execFileSync('import', ['-window', id, path])
+    if (Bun.which('import')) execFileSync('import', ['-window', id, path])
+    else execFileSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-f', 'x11grab', '-window_id', id, '-i', process.env.DISPLAY!, '-frames:v', '1', '-y', path])
   } else await app.screenshot({ path })
 }
 try {
@@ -33,10 +34,19 @@ try {
   assert.ok(!readFileSync(join(dir, 'accounts.vault'), 'utf8').includes(secret))
   await app.close(); app = await launch()
   await app.getByText('Sample account').waitFor({ timeoutMs: 30000 }); await app.getByText('••• •••').waitFor(); await capture('offline-accounts')
-  await app.getByTestId('Show codes').press('enter'); await app.getByTestId('Hide codes').waitFor()
+  const beforePortal = readFileSync(join(dir, 'accounts.vault'))
+  await app.getByTestId('Manage Riot account').press('enter'); await app.getByText('Riot account management').waitFor(); await capture('offline-manage-riot')
+  // Optional integration check with a test-controlled OS browser handler.
+  if (process.env.VERIFY_PORTAL_HANDOFF === '1') {
+    await app.getByTestId('Open Riot sign-in').press('enter')
+    await app.getByText('Continue in your browser. This app cannot see your sign-in result.').waitFor({ timeoutMs: 20000 }); await capture('offline-browser-handoff')
+  }
+  await app.getByTestId('Back to accounts').press('enter'); await app.getByText('Sample account').waitFor()
+  assert.deepEqual(readFileSync(join(dir, 'accounts.vault')), beforePortal)
+  await app.getByTestId('Show codes').press('enter'); await app.getByTestId('Hide codes').waitFor(); await capture('offline-synthetic-code')
   if (process.platform === 'win32') { await app.getByTestId('Copy').press('enter'); await app.getByText('Code copied.').waitFor() }
   await app.getByTestId('Remove').press('enter'); await app.getByTestId('Cancel').press('enter'); await app.getByText('Sample account').waitFor()
-  await app.getByTestId('Remove').press('enter'); await app.getByTestId('Remove from device').press('enter'); await app.getByText('No accounts yet').waitFor()
+  await app.getByTestId('Remove').press('enter'); await capture('offline-confirm-removal'); await app.getByTestId('Remove from device').press('enter'); await app.getByText('No accounts yet').waitFor(); await capture('offline-removed')
   assert.deepEqual((await Vault.open(dir)).read('accounts', null), [])
   console.log('Offline account add, encrypted restart, reveal and confirmed removal passed.')
 } finally { await app.close(); rmSync(dir, { recursive: true, force: true }) }

@@ -6,7 +6,8 @@ export class Accounts {
   rows: SavedAccount[]
   constructor(private vault: Vault) { this.rows = validateAccounts(vault.read('accounts', [])) }
   private save(rows: SavedAccount[]) {
-    this.vault.write('accounts', rows)
+    try { this.vault.write('accounts', rows) }
+    catch { throw new Error('Could not save the change. Check disk space and vault permissions, then try again. Your saved accounts are unchanged.') }
     this.rows = rows
   }
   add(name: string, secret: string) {

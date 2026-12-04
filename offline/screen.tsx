@@ -18,12 +18,13 @@ function Action({ label, click, primary, disabled }: { label: string; click: () 
 function Field({ label, value, change }: { label: string; value: string; change: (v: string) => void }) {
   return <div style={col}><Text bold>{label}</Text><input testId={label} aria-label={label} value={value} onChange={e => change(e.value ?? '')} theme={{ bg: white, text: ink, caret: ink, accent: '#0068d7' }} style={{ width: '100%', height: 42, paddingLeft: 10, borderWidth: 1, borderColor: line, borderRadius: 6, color: ink, fontSize: 16 }} /></div>
 }
-export function OfflineApp({ accounts, startupError, onActivate }: { accounts?: Accounts; startupError: string; onActivate: (fn: () => void) => void }) {
+export function OfflineApp({ accounts, startupError, onActivate, openPortal }: { accounts?: Accounts; startupError: string; onActivate: (fn: () => void) => void; openPortal: () => Promise<void> }) {
   const renderer = useGpuixRequired()
   useEffect(() => { onActivate(() => renderer.activateWindow?.()) }, [renderer, onActivate])
   const [now, tick] = useState(Date.now), [, redraw] = useState(0)
   const [updates] = useState(() => new Updates(() => redraw(n => n + 1)))
-  const [view, setView] = useState<'accounts' | 'add' | 'remove'>('accounts')
+  const [view, setView] = useState<'accounts' | 'add' | 'remove' | 'riot'>('accounts')
+  const [opening, setOpening] = useState(false)
   const [name, setName] = useState(''), [secret, setSecret] = useState(''), [removeId, setRemove] = useState('')
   const [visible, reveal] = useState(false), [error, setError] = useState(''), [message, setMessage] = useState('')
   useEffect(() => {
@@ -38,9 +39,21 @@ export function OfflineApp({ accounts, startupError, onActivate }: { accounts?: 
   return <div style={{ ...col, width: '100%', height: '100%', backgroundColor: white, gap: 0 }}>
     <div style={{ ...row, height: 60, paddingLeft: 28, paddingRight: 28, flexShrink: 0, justifyContent: 'space-between', borderBottomWidth: 1, borderColor: line }}><Text size={18} bold>Riot 2FA Offline</Text><Text color={muted}>{`Version ${version}`}</Text></div>
     <div style={{ ...col, flexGrow: 1, overflowY: 'scroll', padding: 28, gap: 22 }}>
-      <div style={{ ...row, justifyContent: 'space-between' }}><Text size={32} bold>{view === 'add' ? 'Add account' : view === 'remove' ? 'Remove account?' : 'Accounts'}</Text>{view === 'accounts' && <Action label="Add account" primary disabled={!accounts} click={() => { reset(); setView('add') }} />}</div>
-      {!!(startupError || error) && <Text color="#a12418">{startupError || error}</Text>}
-      {view === 'add' ? <div style={col}><Text color={muted}>Use an existing SHA-256 authenticator secret. No sign-in is required.</Text><Field label="Account name" value={name} change={setName} /><Field label="Secret or setup URL" value={secret} change={setSecret} /><Text color={muted}>Secret entry is visible. Check your surroundings before pasting.</Text><div style={row}><Action label="Save account" primary disabled={!name.trim() || !secret.trim()} click={save} /><Action label="Cancel" click={reset} /></div></div> : view === 'remove' ? <div style={col}><Text bold>{rows.find(a => accountId(a) === removeId)?.name || ''}</Text><Text>This deletes the saved account from this device. Keep another way to sign in.</Text><div style={row}><Action label="Cancel" click={reset} /><Action label="Remove from device" click={() => { try { accounts!.remove(removeId); reset() } catch { setError('Could not save the change. Your account was not removed.') } }} /></div></div> : <>
+      <div style={{ ...row, justifyContent: 'space-between' }}><Text size={32} bold>{view === 'add' ? 'Add account' : view === 'remove' ? 'Remove account?' : view === 'riot' ? 'Riot account management' : 'Accounts'}</Text>{view === 'accounts' && <Action label="Add account" primary disabled={!accounts} click={() => { reset(); setView('add') }} />}</div>
+      {!!startupError && <Text color="#a12418">{startupError}</Text>}
+      {!!error && <Text color="#a12418">{error}</Text>}
+      {view === 'riot' ? <div style={col}>
+        <Text>Sign in at account.riotgames.com in your default browser to manage your Riot account.</Text>
+        <Text color={muted}>Enter codes on Riot’s page. Review push and QR requests in Riot Mobile.</Text>
+        <Text color={muted}>Signing in there does not connect this app or change any saved secrets.</Text>
+        <div style={row}><Action label="Open Riot sign-in" primary disabled={opening} click={async () => {
+          setOpening(true); setMessage(''); setError('')
+          try { await openPortal(); setMessage('Continue in your browser. This app cannot see your sign-in result.') }
+          catch (e) { setError((e as Error).message) } finally { setOpening(false) }
+        }} /><Action label="Back to accounts" disabled={opening} click={reset} /></div>
+        {!!message && <Text color={muted}>{message}</Text>}
+      </div> : view === 'add' ? <div style={col}><Text color={muted}>Use an existing SHA-256 authenticator secret. No sign-in is required.</Text><Field label="Account name" value={name} change={setName} /><Field label="Secret or setup URL" value={secret} change={setSecret} /><Text color={muted}>Secret entry is visible. Check your surroundings before pasting.</Text><div style={row}><Action label="Save account" primary disabled={!name.trim() || !secret.trim()} click={save} /><Action label="Cancel" click={reset} /></div></div> : view === 'remove' ? <div style={col}><Text bold>{rows.find(a => accountId(a) === removeId)?.name || ''}</Text><Text>This deletes the saved account from this device. Keep another way to sign in.</Text><div style={row}><Action label="Cancel" click={reset} /><Action label="Remove from device" click={() => { try { accounts!.remove(removeId); reset() } catch (e) { setError((e as Error).message) } }} /></div></div> : <>
+        <div style={row}><Action label="Manage Riot account" click={() => { reset(); setView('riot') }} /></div>
         {!rows.length && !startupError && <div style={{ ...col, paddingTop: 24, paddingBottom: 24 }}><Text size={22} bold>No accounts yet</Text><Text color={muted}>Add a setup secret to generate six-digit codes on this device.</Text></div>}
         {!!rows.length && <><div style={{ ...row, justifyContent: 'space-between' }}><Text color={muted}>{`Codes refresh in ${30 - Math.floor(now / 1000) % 30}s`}</Text><Action label={visible ? 'Hide codes' : 'Show codes'} click={() => reveal(!visible)} /></div>{rows.map(a => {
           let code = ''; try { code = totp(a.seed, now) } catch {}
