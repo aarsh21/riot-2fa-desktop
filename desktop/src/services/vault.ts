@@ -43,16 +43,21 @@ export class Vault {
         const rows = validateAccounts(encrypted ?? []).slice()
         const seedKey = (seed: string) => seed.toUpperCase().replace(/\s/g, '').replace(/=+$/, '')
         const bySeed = new Map(rows.map(row => [seedKey(row.seed), row]))
-        const identities = new Set(rows.map(row => row.puuid))
         for (const row of validateAccounts(legacy)) {
           const key = seedKey(row.seed), prior = bySeed.get(key)
+          // An interrupted migration may already have saved this exact row.
           if (isDeepStrictEqual(prior, row)) continue
-          if (prior || (row.puuid && identities.has(row.puuid))) throw new Error('Conflicting account records. Both files were preserved. Resolve the conflict before reopening.')
-          rows.push(row); bySeed.set(key, row); identities.add(row.puuid)
+          // Plaintext cannot establish an online identity in an existing vault.
+          // Reconnect verifies the code before binding a local secret to Riot.
+          const account = encrypted === undefined ? row : { name: row.name, seed: row.seed }
+          if (isDeepStrictEqual(prior, account)) continue
+          if (prior) throw new Error('Conflicting account records. Both files were preserved. Resolve the conflict before reopening.')
+          rows.push(account); bySeed.set(key, account)
         }
         value = rows
       } else if (encrypted !== undefined && !isDeepStrictEqual(encrypted, legacy)) {
-        throw new Error('Conflicting push credentials. Both files were preserved. Resolve the conflict before reopening.')
+        // Keep both versions. Push state must not lock users out of offline codes.
+        continue
       }
       migrations.push({ name, oldPath, legacy, value, changed: !isDeepStrictEqual(encrypted, value) })
     }
