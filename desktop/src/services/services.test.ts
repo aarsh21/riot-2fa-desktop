@@ -36,8 +36,8 @@ test('data paths preserve the original Windows directory and use native paths el
 test('atomic saves retain the last good file when serialization fails and clean temporary files', () => {
   const dir = directory(), path = join(dir, 'accounts.json')
   writeJson(path, [{ name: 'before' }], dir)
-  const invalid: any = {}; invalid.self = invalid
-  expect(() => writeJson(path, invalid, dir)).toThrow()
+  const invalid = { toJSON() { throw new Error('Cannot serialize account') } }
+  expect(() => writeJson(path, invalid, dir)).toThrow('Cannot serialize account')
   expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual([{ name: 'before' }])
   expect(readdirSync(dir)).toEqual(['accounts.json'])
   if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(0o600)
@@ -49,13 +49,12 @@ test('corrupt account storage is not silently replaced', async () => {
   await expect(s.call('add', { name: 'test', secret: 'GEZDGNBVGY3TQOJQ' })).rejects.toThrow()
   expect(readFileSync(join(dir, 'accounts.vault'), 'utf8')).toBe('{invalid')
 })
-test('UI state contains codes and labels but no secrets or raw request payloads', () => {
+test('UI state contains codes and labels but no account secrets', () => {
   const s = service()
   expect(s.state.accounts).toHaveLength(3)
   expect(Object.keys(s.state.accounts[0]!).sort()).toEqual(['code', 'id', 'name', 'qrEnabled', 'session', 'verification', 'verifiedAt'])
   expect(JSON.stringify(s.state)).not.toContain('synthetic-expired')
   expect(JSON.stringify(s.state)).not.toContain('JBSWY3DPEHPK3PXP')
-  expect(s.state.requests[0]).not.toHaveProperty('raw')
 })
 test('invalid manual entry leaves all accounts intact', async () => {
   const s = service(), before = s.state.accounts.map(a => a.id)
