@@ -35,6 +35,27 @@ function browser(puuid = 'primary') {
 const qr = { url: 'https://authenticate.riotgames.com/?suuid=12345678-test&cluster=eu1' }
 afterEach(() => { for (const s of services.splice(0)) s.close(); for (const s of spies.splice(0)) s.mockRestore(); for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }) })
 
+test('display tracks code rollover, clock changes and independent session expiry', async () => {
+  let now = 1800000000000
+  spies.push(spyOn(Date, 'now').mockImplementation(() => now))
+  const { service, id } = setup([{ name: 'first', seed, access_token: jwt(16) }, { name: 'broken', seed: '!' }])
+  expect(service.state.accounts[0]!.session).toBe('connected')
+  now += 29000
+  service['emit']()
+  expect(service.state.accounts[0]).toMatchObject({ id, code: '249947', session: 'saved' })
+  expect(service.state.accounts[1]!.code).toBeNull()
+  expect(service.state.remaining).toBe(1)
+  now += 1000
+  service['emit']()
+  expect(service.state.accounts[0]!.code).toBe('323407')
+  expect(service.state.remaining).toBe(30)
+  now -= 30000
+  service['emit']()
+  expect(service.state.accounts[0]!.code).toBe('249947')
+  await service.call('remove', { accountId: id })
+  expect(service.state.accounts.map(a => a.code)).toEqual([null])
+})
+
 test('stale push deliveries never prompt and a request that ages out cannot submit a response', async () => {
   let now = 1800000000000
   spies.push(spyOn(Date, 'now').mockImplementation(() => now))

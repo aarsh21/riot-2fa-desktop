@@ -34,6 +34,8 @@ export class AccountService {
   state: State
   error: string | null = null
   private accounts: SavedAccount[] = []
+  // Updates replace account objects. Weak keys let removed accounts fall out of the display cache.
+  private display = new WeakMap<SavedAccount, { id: string; counter: number; code: string | null }>()
   private requests = new Map<string, PendingRequest>()
   private confirmations = new Map<string, QrConfirmation>()
   private listeners = new Set<() => void>()
@@ -91,9 +93,23 @@ export class AccountService {
   }
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   private snapshot(): State {
+    const now = Date.now(), counter = Math.floor(now / 30000)
     return {
-      accounts: this.accounts.map(account => { let code: string | null = null; try { code = totp(account.seed) } catch {} return { id: accountId(account), name: account.name, code, qrEnabled: Boolean(account.puuid || account.sso?.ssid || account.access_token), session: account.sessionExpired ? 'expired' : !account.sso?.ssid && !account.access_token ? 'local' : riot.tokenValid(account.access_token) ? 'connected' : 'saved', verification: account.verification || 'unknown', verifiedAt: account.verifiedAt } }),
-      requests: [...this.requests.values()].map(({ raw, expires, ...request }) => request), remaining: 30 - Math.floor(Date.now() / 1000) % 30,
+      accounts: this.accounts.map(account => {
+        let cached = this.display.get(account)
+        if (!cached || cached.counter !== counter) {
+          let code: string | null = null
+          try { code = totp(account.seed, now) } catch {}
+          cached = { id: cached?.id ?? accountId(account), counter, code }
+          this.display.set(account, cached)
+        }
+        return {
+          id: cached.id, name: account.name, code: cached.code, qrEnabled: Boolean(account.puuid || account.sso?.ssid || account.access_token),
+          session: account.sessionExpired ? 'expired' : !account.sso?.ssid && !account.access_token ? 'local' : riot.tokenValid(account.access_token) ? 'connected' : 'saved',
+          verification: account.verification || 'unknown', verifiedAt: account.verifiedAt,
+        }
+      }),
+      requests: [...this.requests.values()].map(({ raw, expires, ...request }) => request), remaining: 30 - Math.floor(now / 1000) % 30,
       pushStatus: this.pushStatus, demo: this.demo, dark: this.themeDark, storagePath: this.demo ? 'In-memory demo' : this.directory, error: this.error,
       snapshotsEnabled: this.snapshotsEnabled, snapshotStatus: this.snapshotStatus, snapshot: this.latestSnapshot,
     }
