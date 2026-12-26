@@ -36,6 +36,14 @@ test('migration preserves both account sets and is safe to resume before plainte
     expect((await Vault.open(d, keys)).read<unknown>('accounts', [])).toEqual([first, second])
   }
 })
+test('a vault with only push credentials imports local codes without online trust', async () => {
+  const d = directory(), keys = keyStore(), vault = await Vault.open(d, keys)
+  vault.write('fcm_credentials-js', { persistentIds: ['new'] })
+  const local = { name: 'first', seed: 'GEZDGNBVGY3TQOJQ' }
+  writeFileSync(join(d, 'accounts.json'), JSON.stringify([{ ...local, puuid: 'one', verification: 'verified', sso: { ssid: 'synthetic' } }]))
+  expect((await Vault.open(d, keys)).read<unknown>('accounts', [])).toEqual([local])
+  expect((await Vault.open(d, keys)).read<unknown>('accounts', [])).toEqual([local])
+})
 test('conflicting push credentials leave both copies intact and offline accounts available', async () => {
   const d = directory(), keys = keyStore(), vault = await Vault.open(d, keys)
   const accounts = [{ name: 'first', seed: 'GEZDGNBVGY3TQOJQ' }]
@@ -44,7 +52,7 @@ test('conflicting push credentials leave both copies intact and offline accounts
   const path = join(d, 'fcm_credentials-js.json')
   writeFileSync(path, JSON.stringify({ persistentIds: ['old'] }))
   const reopened = await Vault.open(d, keys)
-  expect(reopened.read('accounts', [])).toEqual(accounts)
+  expect(reopened.read<unknown>('accounts', [])).toEqual(accounts)
   expect(reopened.read('fcm_credentials-js', {})).toEqual({ persistentIds: ['new'] })
   expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ persistentIds: ['old'] })
 })

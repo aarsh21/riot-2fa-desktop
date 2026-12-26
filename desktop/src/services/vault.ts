@@ -18,10 +18,12 @@ export class Vault {
     mkdirSync(directory, { recursive: true, mode: 0o700 })
     const identity = { service: 'dev.riot2fa.desktop', name: createHash('sha256').update(realpathSync(directory)).digest('hex') }
     let key: string | null
+    let firstOpen = false
     try {
       key = await keys.get(identity)
       if (!key) {
         if (documents.some(name => existsSync(join(directory, `${name}.vault`)))) throw new Error('Missing vault key')
+        firstOpen = true
         key = randomBytes(32).toString('base64')
         await keys.set({ ...identity, value: key })
         if (await keys.get(identity) !== key) throw new Error('Key verification failed')
@@ -49,7 +51,7 @@ export class Vault {
           if (isDeepStrictEqual(prior, row)) continue
           // Plaintext cannot establish an online identity in an existing vault.
           // Reconnect verifies the code before binding a local secret to Riot.
-          const account = encrypted === undefined ? row : { name: row.name, seed: row.seed }
+          const account = firstOpen ? row : { name: row.name, seed: row.seed }
           if (isDeepStrictEqual(prior, account)) continue
           if (prior) throw new Error('Conflicting account records. Both files were preserved. Resolve the conflict before reopening.')
           rows.push(account); bySeed.set(key, account)
