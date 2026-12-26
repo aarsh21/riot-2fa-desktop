@@ -114,11 +114,14 @@ test('expired online session preserves offline codes, identity and secrets acros
   let now = 1800000000000
   spies.push(spyOn(Date, 'now').mockImplementation(() => now))
   const s = setup()
-  network(() => json({ type: 'auth' }))
+  const calls = network(() => json({ type: 'auth' }))
   await expect(s.service.call('qr_prepare', { accountId: s.id, ...qr })).rejects.toThrow('Reconnect')
   expect(s.service.state.accounts[0]!.session).toBe('expired')
   now += 30 * 24 * 3600 * 1000
   const reopened = s.reopen()
+  await expect(reopened.call('qr_prepare', { accountId: s.id, ...qr })).rejects.toThrow('Reconnect')
+  await expect(reopened.call('verify', { accountId: s.id })).rejects.toThrow('Reconnect')
+  expect(calls).toHaveLength(1)
   expect(reopened.state.accounts[0]!.code).toBe(totp(seed, now))
   expect(reopened.state.accounts[0]!.id).toBe(s.id)
   expect(s.vault.read<SavedAccount[]>('accounts', [])[0]!.seed).toBe(seed)
@@ -152,6 +155,29 @@ test('QR 401 refreshes once; approval refreshes again if the bearer expires duri
   await expect(s.service.call('qr_approve', { confirmation: result.confirmation })).rejects.toThrow('expired')
   expect(approvals).toBe(1)
 })
+
+for (const scenario of ['deadline', 'refresh', 'shutdown', 'reconnect']) {
+  test(`QR confirmation cannot be used after ${scenario}`, async () => {
+    let now = 1800000000000, approvals = 0
+    spies.push(spyOn(Date, 'now').mockImplementation(() => now))
+    const { service, id } = setup([{ name: 'primary#TEST', seed, puuid: 'primary', sso: { ssid: 'old' }, access_token: jwt() }])
+    const user = browser()
+    network(url => {
+      if (url.pathname.endsWith('/authentication')) return json({}, ++approvals === 1 && scenario === 'refresh' ? 401 : 200)
+      if (url.hostname === 'auth.riotgames.com') {
+        if (scenario === 'refresh') now += 2
+        return json({ type: 'response', response: { parameters: { uri: `http://localhost/redirect#access_token=${jwt()}` } } })
+      }
+      return user(url) || json({})
+    })
+    const { confirmation } = await service.call('qr_prepare', { accountId: id, ...qr })
+    if (scenario === 'reconnect') await service.call('reconnect', { accountId: id })
+    if (scenario === 'shutdown') service.close()
+    now += scenario === 'deadline' ? 90000 : 89999
+    await expect(service.call('qr_approve', { confirmation })).rejects.toThrow(/expired|closing/)
+    expect(approvals).toBe(scenario === 'refresh' ? 1 : 0)
+  })
+}
 
 test('failed QR approval is not retried on network errors', async () => {
   const s = setup([{ name: 'primary#TEST', seed, puuid: 'primary', access_token: jwt() }])
@@ -212,6 +238,14 @@ test('already enabled MFA with no saved secret is not reset or re-enrolled', asy
   await expect(s.service.call('login')).rejects.toThrow('Import its existing secret')
   expect(s.service.state.accounts).toHaveLength(0)
   expect(calls.some(c => c.url.pathname.endsWith('/enable'))).toBe(false)
+})
+
+test('authorization failure before verification preserves the last accepted result', async () => {
+  const s = setup([{ name: 'primary', seed, sso: { ssid: 'original' }, verification: 'verified', verifiedAt: 123 }])
+  const calls = network(() => json({}, 400))
+  await expect(s.service.call('verify', { accountId: s.id })).rejects.toThrow()
+  expect(calls.map(c => c.url.pathname)).toEqual(['/api/v1/authorization'])
+  expect(s.reopen().state.accounts[0]).toMatchObject({ verification: 'verified', verifiedAt: 123 })
 })
 
 test('Riot rejection labels the code and never destroys the saved secret', async () => {

@@ -133,6 +133,7 @@ export class AccountService {
     this.commit([...this.accounts, account])
   }
   async call(method: string, params: Record<string, unknown> = {}): Promise<Result> {
+    if (this.stopped) throw new riot.ServiceError('The app is closing. Your accounts are saved.')
     if (method === 'cancel_scan') { this.captureController?.abort(); return {} }
     if (method === 'cancel_login') { this.browser.cancel(); return { message: 'Cancelling browser login' } }
     if (this.busy) throw new riot.ServiceError('Another action is still running. Wait for it to finish.')
@@ -150,6 +151,7 @@ export class AccountService {
         case 'remove': {
           const account = this.account(params.accountId)
           this.commit(this.accounts.filter(a => a !== account))
+          this.confirmations.clear()
           this.registrations.delete(accountId(account))
           for (const [id, request] of this.requests) if (request.accountId === params.accountId) this.requests.delete(id)
           return { message: 'Account removed from this device' }
@@ -210,6 +212,7 @@ export class AccountService {
       if (!sessionToken.token) throw new riot.ServiceError('Riot needs another browser sign-in. Nothing was changed.')
       await riot.verifyMfa(sessionToken.token, target.seed)
       this.update(target, { puuid, sso: sessionToken.cookies, access_token: sessionToken.token, sessionExpired: false, verification: 'verified', verifiedAt: Date.now() })
+      this.confirmations.clear()
       this.registrations.delete(accountId(target))
       if (this.push?.token) {
         try { await this.registerAccount(target, this.push.token, true) }
@@ -220,6 +223,7 @@ export class AccountService {
     const existing = target || this.accounts.find(a => a.puuid === puuid)
     if (existing) {
       this.update(existing, { sso: session.sso, access_token: undefined, sessionExpired: false })
+      this.confirmations.clear()
       this.registrations.delete(accountId(existing))
       const result = await this.checkCode(this.account(accountId(existing)))
       return { message: `Account reconnected. ${result.message}` }
@@ -246,16 +250,15 @@ export class AccountService {
   }
   private async checkCode(account: SavedAccount): Promise<Result> {
     if (this.demo) return { message: 'Demo code check. No request was sent to Riot.' }
-    try {
-      await this.authorized(account, token => riot.verifyMfa(token, account.seed))
-      this.update(account, { verification: 'verified', verifiedAt: Date.now() })
-    } catch (error) {
-      if (error instanceof riot.ServiceError && error.status === 400) {
+    await this.authorized(account, async token => {
+      try { await riot.verifyMfa(token, account.seed) }
+      catch (error) {
+        if (!(error instanceof riot.ServiceError) || error.status !== 400) throw error
         this.update(account, { verification: 'rejected' })
         throw new riot.ServiceError('Riot rejected this code. Check that your computer sets time automatically. If Riot Mobile was set up again elsewhere, this saved secret may have been replaced. Reconnecting preserves your secret; it cannot repair a replaced secret.')
       }
-      throw error
-    }
+    })
+    this.update(account, { verification: 'verified', verifiedAt: Date.now() })
     // Push registration is separate from code verification. Its failure must
     // neither mark valid codes broken nor claim that notifications are ready.
     if (this.push?.token) {
@@ -274,6 +277,7 @@ export class AccountService {
   }
   private async validToken(account: SavedAccount, force = false): Promise<string> {
     account = this.account(accountId(account))
+    if (account.sessionExpired) throw new riot.ServiceError('Choose Reconnect to sign in again. Your offline codes are unchanged.', 'session')
     if (!force && riot.tokenValid(account.access_token)) return account.access_token!
     const id = accountId(account)
     const pending = this.tokenRequests.get(id)
@@ -452,9 +456,15 @@ export class AccountService {
   private async approveQr(id: string): Promise<Result> {
     const request = this.confirmations.get(id)
     this.confirmations.delete(id)
-    if (!request || request.expires < Date.now()) throw new riot.ServiceError('This confirmation expired. Scan the code again.')
-    const account = this.account(request.accountId)
-    const result = await this.authorized(account, token => riot.approveQr(token, request.suuid, request.cluster))
+    const checkConfirmation = () => {
+      if (!request || this.stopped || request.expires <= Date.now()) throw new riot.ServiceError('This confirmation expired. Scan the code again.')
+      return request
+    }
+    const account = this.account(checkConfirmation().accountId)
+    const result = await this.authorized(account, token => {
+      const { suuid, cluster } = checkConfirmation()
+      return riot.approveQr(token, suuid, cluster)
+    })
     if (Object.keys(result).length && result.success !== true) throw new riot.ServiceError('Riot did not confirm the sign-in. Try a new QR code.')
     return { message: 'QR sign-in approved' }
   }
@@ -468,6 +478,7 @@ export class AccountService {
   }
   close() {
     this.stopped = true; clearInterval(this.timer)
+    this.confirmations.clear()
     if (this.appearanceTimer) clearInterval(this.appearanceTimer)
     if (this.renewalTimer) clearInterval(this.renewalTimer)
     for (const timer of this.clipboardTimers) clearTimeout(timer)
