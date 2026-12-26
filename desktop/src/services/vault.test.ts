@@ -22,6 +22,31 @@ test('migrates accounts and sessions without leaving plaintext, then reopens', a
   vault.write('accounts', accounts)
   expect(readFileSync(join(d, 'accounts.vault'), 'utf8')).not.toBe(encrypted)
 })
+test('migration preserves both account sets and is safe to resume before plaintext cleanup', async () => {
+  const d = directory(), keys = keyStore(), vault = await Vault.open(d, keys)
+  const first = { name: 'first', seed: 'GEZDGNBVGY3TQOJQ', puuid: 'one', verification: 'verified' }
+  const second = { name: 'second', seed: 'JBSWY3DPEHPK3PXP', puuid: 'two', sso: { ssid: 'synthetic' } }
+  vault.write('accounts', [first])
+  const path = join(d, 'accounts.json')
+  for (const legacy of [[second], [second, first]]) {
+    writeFileSync(path, JSON.stringify(legacy))
+    expect((await Vault.open(d, keys)).read<unknown>('accounts', [])).toEqual([first, second])
+    expect(existsSync(path)).toBe(false)
+    expect((await Vault.open(d, keys)).read<unknown>('accounts', [])).toEqual([first, second])
+  }
+})
+test('ambiguous or malformed migration keeps both originals untouched', async () => {
+  const d = directory(), keys = keyStore(), vault = await Vault.open(d, keys)
+  const first = { name: 'first', seed: 'GEZDGNBVGY3TQOJQ', puuid: 'one' }
+  vault.write('accounts', [first])
+  const path = join(d, 'accounts.json'), encrypted = join(d, 'accounts.vault'), before = readFileSync(encrypted)
+  for (const value of [null, [{ ...first, seed: 'JBSWY3DPEHPK3PXP' }], [{ name: 'other', seed: 'gezdgnbv gy3tqojq=' }]]) {
+    writeFileSync(path, JSON.stringify(value))
+    await expect(Vault.open(d, keys)).rejects.toThrow()
+    expect(readFileSync(path, 'utf8')).toBe(JSON.stringify(value))
+    expect(readFileSync(encrypted)).toEqual(before)
+  }
+})
 test('missing or locked OS keys preserve the encrypted file', async () => {
   const d = directory(), keys = keyStore(), v = await Vault.open(d, keys)
   v.write('accounts', [{ name: 'test', seed: 'GEZDGNBVGY3TQOJQ' }])

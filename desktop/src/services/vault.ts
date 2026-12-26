@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
 import { existsSync, realpathSync, mkdirSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { readJson, writeJson, validateAccounts } from './storage'
 
 type KeyStore = Pick<typeof Bun.secrets, 'get' | 'set'>
@@ -30,19 +31,36 @@ export class Vault {
     }
     const vault = new Vault(directory, Buffer.from(key, 'base64'))
     // Check every existing document before migrating or deleting anything.
-    for (const name of documents) {
-      const encrypted = vault.read<unknown>(name, null)
-      const legacy = readJson<unknown>(join(directory, `${name}.json`), null)
-      if (name === 'accounts') {
-        if (encrypted !== null) validateAccounts(encrypted)
-        if (legacy !== null) validateAccounts(legacy)
-      }
-    }
+    const migrations = []
     for (const name of documents) {
       const oldPath = join(directory, `${name}.json`)
-      if (!existsSync(oldPath)) continue
-      if (!existsSync(vault.path(name))) vault.write(name, readJson(oldPath, null))
-      vault.read(name, null)
+      const encrypted = vault.read<unknown>(name, undefined)
+      const legacy = readJson<unknown>(oldPath, undefined)
+      if (name === 'accounts' && encrypted !== undefined) validateAccounts(encrypted)
+      if (legacy === undefined) continue
+      let value = legacy
+      if (name === 'accounts') {
+        const rows = validateAccounts(encrypted ?? []).slice()
+        const seedKey = (seed: string) => seed.toUpperCase().replace(/\s/g, '').replace(/=+$/, '')
+        const bySeed = new Map(rows.map(row => [seedKey(row.seed), row]))
+        const identities = new Set(rows.map(row => row.puuid))
+        for (const row of validateAccounts(legacy)) {
+          const key = seedKey(row.seed), prior = bySeed.get(key)
+          if (isDeepStrictEqual(prior, row)) continue
+          if (prior || (row.puuid && identities.has(row.puuid))) throw new Error('Conflicting account records. Both files were preserved. Resolve the conflict before reopening.')
+          rows.push(row); bySeed.set(key, row); identities.add(row.puuid)
+        }
+        value = rows
+      } else if (encrypted !== undefined && !isDeepStrictEqual(encrypted, legacy)) {
+        throw new Error('Conflicting push credentials. Both files were preserved. Resolve the conflict before reopening.')
+      }
+      migrations.push({ name, oldPath, legacy, value, changed: !isDeepStrictEqual(encrypted, value) })
+    }
+    for (const { name, oldPath, legacy, value, changed } of migrations) {
+      if (changed) vault.write(name, value)
+      if (!isDeepStrictEqual(vault.read(name, undefined), value) || !isDeepStrictEqual(readJson(oldPath, undefined), legacy)) {
+        throw new Error('Migration could not be verified. The original file was preserved.')
+      }
       unlinkSync(oldPath)
     }
     return vault
