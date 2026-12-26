@@ -45,6 +45,8 @@ test('stale push deliveries never prompt and a request that ages out cannot subm
   expect(service.state.requests).toHaveLength(0); expect(notify).not.toHaveBeenCalled()
   service['onPush']({ ...raw, attempted_at: String(now - 179999) })
   expect(service.state.requests).toHaveLength(1)
+  expect(service.state.requests[0]).not.toHaveProperty('raw')
+  expect(service.state.requests[0]).not.toHaveProperty('expires')
   now += 2
   await expect(service.call('respond', { requestId: raw.suuid, approve: true })).rejects.toThrow('expired')
   expect(service.state.requests).toHaveLength(0); expect(calls).toHaveLength(0)
