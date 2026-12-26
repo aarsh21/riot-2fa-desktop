@@ -47,7 +47,8 @@ export class AccountService {
   private clipboardTimers = new Set<ReturnType<typeof setTimeout>>()
   private stopped = false
   private busy = false
-  private lastRegisteredToken = ''
+  private registrationToken = ''
+  private registrations = new Map<string, Promise<void>>()
   private themeDark = true
   private pushStatus = 'Starting listener'
   private snapshots = new Snapshots()
@@ -132,6 +133,7 @@ export class AccountService {
         case 'remove': {
           const account = this.account(params.accountId)
           this.commit(this.accounts.filter(a => a !== account))
+          this.registrations.delete(accountId(account))
           for (const [id, request] of this.requests) if (request.accountId === params.accountId) this.requests.delete(id)
           return { message: 'Account removed from this device' }
         }
@@ -191,15 +193,17 @@ export class AccountService {
       if (!sessionToken.token) throw new riot.ServiceError('Riot needs another browser sign-in. Nothing was changed.')
       await riot.verifyMfa(sessionToken.token, target.seed)
       this.update(target, { puuid, sso: sessionToken.cookies, access_token: sessionToken.token, sessionExpired: false, verification: 'verified', verifiedAt: Date.now() })
+      this.registrations.delete(accountId(target))
       if (this.push?.token) {
-        try { await this.authorized(target, token => riot.registerPush(token, this.push!.token)) }
-        catch { this.lastRegisteredToken = ''; return { message: 'Riot accepted your code. QR access is connected; push registration will retry automatically.' } }
+        try { await this.registerAccount(target, this.push.token, true) }
+        catch { return { message: 'Riot accepted your code. QR access is connected; push registration will retry automatically.' } }
       }
       return { message: 'Riot accepted your code. Account connected for QR sign-in.' }
     }
     const existing = target || this.accounts.find(a => a.puuid === puuid)
     if (existing) {
       this.update(existing, { sso: session.sso, access_token: undefined, sessionExpired: false })
+      this.registrations.delete(accountId(existing))
       const result = await this.checkCode(this.account(accountId(existing)))
       return { message: `Account reconnected. ${result.message}` }
     }
@@ -238,8 +242,8 @@ export class AccountService {
     // Push registration is separate from code verification. Its failure must
     // neither mark valid codes broken nor claim that notifications are ready.
     if (this.push?.token) {
-      try { await this.authorized(account, token => riot.registerPush(token, this.push!.token)) }
-      catch { this.lastRegisteredToken = ''; return { message: 'Riot accepted your code. Push registration will retry automatically; use codes or QR sign-in.' } }
+      try { await this.registerAccount(account, this.push.token, true) }
+      catch { return { message: 'Riot accepted your code. Push registration will retry automatically; use codes or QR sign-in.' } }
     }
     return { message: 'Riot accepted your code. Codes work offline; QR sign-in uses your online session.' }
   }
@@ -310,15 +314,57 @@ export class AccountService {
       if (!this.stopped && this.push?.token) await this.registerExisting(this.push.token)
     } finally { this.renewing = false }
   }
+  private registrationsFor(token: string) {
+    if (token !== this.registrationToken) {
+      this.registrationToken = token
+      this.registrations = new Map()
+    }
+    return this.registrations
+  }
+  private registerAccount(account: SavedAccount, token: string, explicit = false) {
+    const registrations = this.registrationsFor(token), id = accountId(account)
+    // Share in-flight work and keep successful promises until invalidated. An
+    // explicit check always replaces the entry, even if it previously succeeded.
+    const previous = registrations.get(id)
+    if (!explicit && previous) return previous
+    const current = (): boolean => !this.stopped && registrations === this.registrations && registrations.get(id) === attempt
+    const send = async (bearer: string) => {
+      if (!current()) return
+      try { await riot.registerPush(bearer, token) }
+      catch (error) {
+        // Startup renewal may have joined this attempt after replacing its bearer.
+        // Only reuse a completed refresh; explicit checks use authorized's retry.
+        if (explicit || !(error instanceof riot.ServiceError) || error.status !== 401 || !current()) throw error
+        const fresh = this.account(id).access_token
+        if (!fresh || fresh === bearer || !riot.tokenValid(fresh)) throw error
+        await riot.registerPush(fresh, token)
+      }
+    }
+    const attempt: Promise<void> = (explicit ? this.authorized(account, send) : this.validToken(account).then(send))
+      .catch(error => {
+        if (registrations.get(id) !== attempt) return
+        registrations.delete(id)
+        throw error
+      })
+    registrations.set(id, attempt)
+    return attempt
+  }
   private async registerExisting(token: string) {
-    if (token === this.lastRegisteredToken || this.stopped) return
+    if (!token || this.stopped) return
+    const registrations = this.registrationsFor(token)
     let failures = 0, expired = false
-    for (const account of [...this.accounts]) {
-      if (!account.sso?.ssid || this.stopped) continue
-      try { await riot.registerPush(await this.validToken(account), token) }
+    for (const [index, saved] of this.accounts.entries()) {
+      if (this.stopped || registrations !== this.registrations) return
+      let account = this.accounts[index]
+      if (account !== saved) {
+        const id = accountId(saved)
+        account = this.accounts.find(a => accountId(a) === id)
+      }
+      if (!account?.sso?.ssid) continue
+      try { await this.registerAccount(account, token) }
       catch (error) { failures++; expired ||= error instanceof riot.ServiceError && error.kind === 'session' }
     }
-    this.lastRegisteredToken = failures ? '' : token
+    if (this.stopped || registrations !== this.registrations) return
     if (failures) this.pushStatus = expired ? 'Listener connected · Some accounts need reconnection' : 'Listener connected · Account registration will retry'
     else if (this.pushStatus.startsWith('Listener connected')) this.pushStatus = 'Listening'
     this.emit()

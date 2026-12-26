@@ -290,3 +290,90 @@ test('a transient account push registration failure is retried for the same deli
   await (s.service as any).registerExisting('same-delivery-token')
   expect(calls).toHaveLength(2)
 })
+
+test('overlapping registration rounds share work and only failed accounts retry until token rotation', async () => {
+  const { service } = setup([seed, 'JBSWY3DPEHPK3PXP'].map((seed, i) => ({ name: String(i), seed, sso: { ssid: 'fake' }, access_token: jwt(3600 + i) })))
+  let count = 0
+  const calls = network(() => json({}, ++count === 2 ? 503 : 200))
+  await Promise.all([service['registerExisting']('first'), service['registerExisting']('first')])
+  expect(calls).toHaveLength(2)
+  expect(service.state.pushStatus).toContain('will retry')
+  await service['registerExisting']('first')
+  expect(calls).toHaveLength(3)
+  expect(calls[2]!.options.headers).toEqual(calls[1]!.options.headers)
+  expect(service.state.pushStatus).toBe('Listening')
+  await service['registerExisting']('second')
+  expect(calls).toHaveLength(5)
+})
+
+test('explicit verification registers even after success and its failure requires another background attempt', async () => {
+  const { service, id } = setup([{ name: 'primary', seed, sso: { ssid: 'fake' }, access_token: jwt() }])
+  service['push'] = { token: 'same', close() {} } as NonNullable<AccountService['push']>
+  let registrations = 0
+  network(url => json({}, url.pathname.endsWith('/device') && ++registrations === 2 ? 503 : 200))
+  await service['registerExisting']('same')
+  expect((await service.call('verify', { accountId: id })).message).toContain('retry')
+  await service['registerExisting']('same')
+  await service['registerExisting']('same')
+  expect(registrations).toBe(3)
+})
+
+test('reconnection and removal invalidate registration even if the same identity returns', async () => {
+  const account = { name: 'primary', seed, puuid: 'primary', sso: { ssid: 'fake' }, access_token: jwt() }
+  const { service, id } = setup([account]), user = browser()
+  const calls = network(url => user(url) || (url.hostname === 'auth.riotgames.com' ? json({ type: 'response', response: { parameters: { uri: `http://localhost/redirect#access_token=${jwt()}` } } }) : json({})))
+  await service['registerExisting']('same')
+  await service.call('reconnect', { accountId: id })
+  await service['registerExisting']('same')
+  await service.call('remove', { accountId: id })
+  service['store'](account)
+  await service['registerExisting']('same')
+  expect(calls.filter(c => c.url.pathname.endsWith('/device'))).toHaveLength(3)
+})
+
+test('late failure from an old delivery token cannot invalidate a newer success', async () => {
+  const { service } = setup([{ name: 'primary', seed, sso: { ssid: 'fake' }, access_token: jwt() }])
+  const ready = Promise.withResolvers<void>(), gate = Promise.withResolvers<Response>()
+  const calls = network((_, options) => {
+    if (JSON.parse(String(options.body)).device_token === 'old') { ready.resolve(); return gate.promise }
+    return json({})
+  })
+  const old = service['registerExisting']('old')
+  await ready.promise
+  await service['registerExisting']('new')
+  gate.resolve(json({}, 503)); await old
+  await service['registerExisting']('new')
+  expect(calls).toHaveLength(2)
+  expect(service.state.pushStatus).not.toContain('will retry')
+})
+
+test('background registration retries a late 401 with the bearer already renewed at startup', async () => {
+  const old = jwt(), fresh = jwt(7200)
+  const { service } = setup([{ name: 'primary', seed, sso: { ssid: 'fake' }, access_token: old }])
+  const started = Promise.withResolvers<void>(), gate = Promise.withResolvers<Response>()
+  // Release the pending PUT only as renewal starts its registration round.
+  service['push'] = { get token() { gate.resolve(json({}, 401)); return 'same' }, close() {} } as NonNullable<AccountService['push']>
+  const bearers: string[] = []
+  const calls = network((url, options) => {
+    if (url.hostname === 'auth.riotgames.com') return json({ type: 'response', response: { parameters: { uri: `http://localhost/redirect#access_token=${fresh}` } } })
+    const header = new Headers(options.headers).get('authorization')
+    bearers.push(header === `Bearer ${old}` ? 'old' : header === `Bearer ${fresh}` ? 'fresh' : 'unexpected')
+    if (bearers.length === 1) { started.resolve(); return gate.promise }
+    return json({})
+  })
+  const first = service['registerExisting']('same')
+  await started.promise
+  await Promise.all([first, service['renewSessions']()])
+  expect(bearers).toEqual(['old', 'fresh'])
+  expect(service.state.pushStatus).not.toContain('reconnection')
+  await service['registerExisting']('same')
+  expect(calls).toHaveLength(3)
+})
+
+test('background registration never mints on 401 or retries an unchanged bearer', async () => {
+  const { service } = setup([{ name: 'primary', seed, sso: { ssid: 'fake' }, access_token: jwt() }])
+  const calls = network(() => json({}, 401))
+  await service['registerExisting']('same')
+  expect(calls).toHaveLength(1)
+  expect(service.state.pushStatus).toContain('reconnection')
+})
