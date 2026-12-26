@@ -22,6 +22,7 @@ function pushExpiry(attemptedAt: unknown, received: number) {
   return (typeof timestamp === 'number' && Number.isFinite(timestamp) ? Math.min(received, timestamp) : received) + pushLifetime
 }
 type QrConfirmation = { accountId: string; suuid: string; cluster: string; expires: number }
+type Registration = { attempt: Promise<void>; failure?: 'unauthorized' | 'session' | 'retry' }
 
 async function loginStep<T>(label: string, action: () => Promise<T>): Promise<T> {
   try { return await action() }
@@ -48,7 +49,7 @@ export class AccountService {
   private stopped = false
   private busy = false
   private registrationToken = ''
-  private registrations = new Map<string, Promise<void>>()
+  private registrations = new Map<string, Registration>()
   private themeDark = true
   private pushStatus = 'Starting listener'
   private snapshots = new Snapshots()
@@ -321,38 +322,63 @@ export class AccountService {
     }
     return this.registrations
   }
-  private registerAccount(account: SavedAccount, token: string, explicit = false) {
+  private registerAccount(account: SavedAccount, token: string, explicit = false): Promise<void> {
     const registrations = this.registrationsFor(token), id = accountId(account)
     // Share in-flight work and keep successful promises until invalidated. An
     // explicit check always replaces the entry, even if it previously succeeded.
     const previous = registrations.get(id)
-    if (!explicit && previous) return previous
-    const current = (): boolean => !this.stopped && registrations === this.registrations && registrations.get(id) === attempt
+    if (!explicit && previous && !previous.failure) return previous.attempt
+    const current = (): boolean => !this.stopped && registrations === this.registrations && registrations.get(id) === entry
+    let rejected: string | undefined
     const send = async (bearer: string) => {
-      if (!current()) return
+      if (!current()) {
+        // Rotation can finish a background PUT with the rejected bearer while
+        // authorized is refreshing it. Spend only that retry on the new token.
+        if (explicit && !this.stopped && registrations !== this.registrations && rejected && rejected !== bearer &&
+            this.registrations.get(id)?.failure === 'unauthorized' && this.account(id).access_token === bearer && riot.tokenValid(bearer)) {
+          await this.registerAccount(account, this.registrationToken)
+        }
+        return
+      }
       try { await riot.registerPush(bearer, token) }
       catch (error) {
         // Startup renewal may have joined this attempt after replacing its bearer.
         // Only reuse a completed refresh; explicit checks use authorized's retry.
-        if (explicit || !(error instanceof riot.ServiceError) || error.status !== 401 || !current()) throw error
+        if (!current()) return
+        if (!(error instanceof riot.ServiceError) || error.status !== 401) throw error
+        if (explicit) { rejected = bearer; throw error }
         const fresh = this.account(id).access_token
         if (!fresh || fresh === bearer || !riot.tokenValid(fresh)) throw error
         await riot.registerPush(fresh, token)
       }
     }
-    const attempt: Promise<void> = (explicit ? this.authorized(account, send) : this.validToken(account).then(send))
+    const attempt = (explicit ? this.authorized(account, send) : this.validToken(account).then(send))
       .catch(error => {
-        if (registrations.get(id) !== attempt) return
-        registrations.delete(id)
+        if (registrations.get(id) !== entry && !explicit) return
+        entry.failure = error instanceof riot.ServiceError && error.status === 401 ? 'unauthorized'
+          : error instanceof riot.ServiceError && error.kind === 'session' ? 'session' : 'retry'
         throw error
       })
-    registrations.set(id, attempt)
-    return attempt
+    const entry: Registration = { attempt }
+    registrations.set(id, entry)
+    if (!explicit) return entry.attempt
+    return entry.attempt.then(() => {
+      if (current()) return
+      // A skipped or already-sent obsolete PUT is not proof of registration.
+      const replacement = this.registrations.get(id)
+      if (this.stopped || !replacement) throw new riot.ServiceError('Push registration interrupted.')
+      return replacement.attempt
+    }).finally(() => { if (!this.stopped && this.pushStatus.startsWith('Listener connected')) this.registrationStatus() })
+  }
+  private registrationStatus() {
+    const failures = [...this.registrations.values()].filter(entry => entry.failure)
+    if (failures.length) this.pushStatus = failures.some(entry => entry.failure !== 'retry') ? 'Listener connected · Some accounts need reconnection' : 'Listener connected · Account registration will retry'
+    else if (this.pushStatus.startsWith('Listener connected')) this.pushStatus = 'Listening'
+    this.emit()
   }
   private async registerExisting(token: string) {
     if (!token || this.stopped) return
     const registrations = this.registrationsFor(token)
-    let failures = 0, expired = false
     for (const [index, saved] of this.accounts.entries()) {
       if (this.stopped || registrations !== this.registrations) return
       let account = this.accounts[index]
@@ -362,12 +388,10 @@ export class AccountService {
       }
       if (!account?.sso?.ssid) continue
       try { await this.registerAccount(account, token) }
-      catch (error) { failures++; expired ||= error instanceof riot.ServiceError && error.kind === 'session' }
+      catch { /* Each registration records its own failure for the listener status. */ }
     }
     if (this.stopped || registrations !== this.registrations) return
-    if (failures) this.pushStatus = expired ? 'Listener connected · Some accounts need reconnection' : 'Listener connected · Account registration will retry'
-    else if (this.pushStatus.startsWith('Listener connected')) this.pushStatus = 'Listening'
-    this.emit()
+    this.registrationStatus()
   }
   private onPush(raw: Record<string, unknown>) {
     const account = this.accounts.find(a => a.puuid && a.puuid === raw.puuid)

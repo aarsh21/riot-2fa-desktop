@@ -318,6 +318,70 @@ test('explicit verification registers even after success and its failure require
   expect(registrations).toBe(3)
 })
 
+for (const status of [200, 503, 401, 'shutdown', 'background failure', 'already registered']) test(`delivery rotation during explicit bearer refresh follows the new registration (${status})`, async () => {
+  const old = jwt(), fresh = jwt(7200)
+  const { service, id } = setup([{ name: 'primary', seed, sso: { ssid: 'fake' }, access_token: old }])
+  service['push'] = { token: 'A', close() {} } as NonNullable<AccountService['push']>
+  const started = Promise.withResolvers<void>(), gate = Promise.withResolvers<Response>()
+  const puts: string[] = []
+  const calls = network((url, options) => {
+    if (url.hostname === 'auth.riotgames.com') { started.resolve(); return gate.promise }
+    if (url.pathname.endsWith('/verify')) return json({})
+    const header = new Headers(options.headers).get('authorization')
+    const bearer = header === `Bearer ${old}` ? 'old' : header === `Bearer ${fresh}` ? 'fresh' : 'unexpected'
+    const token = JSON.parse(String(options.body)).device_token
+    puts.push(`${options.method} ${token} ${bearer}`)
+    if (token === 'B' && status === 'background failure') return json({}, 503)
+    if (token === 'B' && status === 'already registered') return json({})
+    return json({}, bearer === 'old' || typeof status !== 'number' ? 401 : status)
+  })
+  const verification = service.call('verify', { accountId: id })
+  await started.promise
+  service['push'].token = 'B'
+  await service['registerExisting']('B')
+  if (status === 'shutdown') service.close()
+  if (typeof status === 'number') expect(service.state.pushStatus).toContain('reconnection')
+  gate.resolve(json({ type: 'response', response: { parameters: { uri: `http://localhost/redirect#access_token=${fresh}` } } }))
+  const result = await verification
+  if (typeof status !== 'number') {
+    expect(puts).toEqual(['PUT A old', 'PUT B old'])
+    expect(calls).toHaveLength(4)
+    if (status === 'background failure') expect(result.message).toContain('retry')
+    if (status === 'already registered') expect(result.message).not.toContain('retry')
+    return
+  }
+  expect(puts).toEqual(['PUT A old', 'PUT B old', 'PUT B fresh'])
+  expect(service.state.accounts[0]!.verification).toBe('verified')
+  expect(service.state.accounts[0]!.session).toBe(status === 401 ? 'expired' : 'connected')
+  if (status === 200) {
+    expect(result.message).not.toContain('retry')
+    expect(service.state.pushStatus).toBe('Listening')
+    await service['registerExisting']('B')
+  } else {
+    expect(result.message).toContain('retry')
+    expect(service.state.pushStatus).toContain(status === 401 ? 'reconnection' : 'will retry')
+  }
+  expect(calls).toHaveLength(5)
+})
+
+test('delivery rotation cannot report success for an obsolete explicit PUT when the replacement failed', async () => {
+  const { service, id } = setup([{ name: 'primary', seed, sso: { ssid: 'fake' }, access_token: jwt() }])
+  service['push'] = { token: 'A', close() {} } as NonNullable<AccountService['push']>
+  const started = Promise.withResolvers<void>(), gate = Promise.withResolvers<Response>()
+  const calls = network((url, options) => {
+    if (url.pathname.endsWith('/verify')) return json({})
+    if (JSON.parse(String(options.body)).device_token === 'A') { started.resolve(); return gate.promise }
+    return json({}, 503)
+  })
+  const verification = service.call('verify', { accountId: id })
+  await started.promise
+  service['push'].token = 'B'
+  await service['registerExisting']('B')
+  gate.resolve(json({}))
+  expect((await verification).message).toContain('retry')
+  expect(calls).toHaveLength(3)
+})
+
 test('reconnection and removal invalidate registration even if the same identity returns', async () => {
   const account = { name: 'primary', seed, puuid: 'primary', sso: { ssid: 'fake' }, access_token: jwt() }
   const { service, id } = setup([account]), user = browser()
