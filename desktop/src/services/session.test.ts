@@ -382,6 +382,37 @@ test('delivery rotation cannot report success for an obsolete explicit PUT when 
   expect(calls).toHaveLength(3)
 })
 
+test('repeated delivery rotation follows C failure even when B succeeds last', async () => {
+  const { service, id } = setup([{ name: 'primary', seed, sso: { ssid: 'fake' }, access_token: jwt() }])
+  service['push'] = { token: 'A', close() {} } as NonNullable<AccountService['push']>
+  const startedA = Promise.withResolvers<void>(), startedB = Promise.withResolvers<void>()
+  const a = Promise.withResolvers<Response>(), b = Promise.withResolvers<Response>()
+  const puts: string[] = []
+  network((url, options) => {
+    if (url.pathname.endsWith('/verify')) return json({})
+    const token = JSON.parse(String(options.body)).device_token
+    puts.push(token)
+    if (token === 'A') { startedA.resolve(); return a.promise }
+    if (token === 'B') { startedB.resolve(); return b.promise }
+    return json({}, 503)
+  })
+  const verification = service.call('verify', { accountId: id })
+  await startedA.promise
+  const first = service['registrations'].get(id)!.attempt
+  service['push'].token = 'B'
+  const second = service['registerExisting']('B')
+  await startedB.promise
+  a.resolve(json({}))
+  await first // Explicit verification has joined B, which is still gated.
+  service['push'].token = 'C'
+  await service['registerExisting']('C')
+  b.resolve(json({}))
+  await second
+  expect((await verification).message).toContain('retry')
+  expect(service.state.pushStatus).toContain('will retry')
+  expect(puts).toEqual(['A', 'B', 'C'])
+})
+
 test('reconnection and removal invalidate registration even if the same identity returns', async () => {
   const account = { name: 'primary', seed, puuid: 'primary', sso: { ssid: 'fake' }, access_token: jwt() }
   const { service, id } = setup([account]), user = browser()

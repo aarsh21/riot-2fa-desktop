@@ -362,13 +362,20 @@ export class AccountService {
     const entry: Registration = { attempt }
     registrations.set(id, entry)
     if (!explicit) return entry.attempt
-    return entry.attempt.then(() => {
-      if (current()) return
-      // A skipped or already-sent obsolete PUT is not proof of registration.
-      const replacement = this.registrations.get(id)
-      if (this.stopped || !replacement) throw new riot.ServiceError('Push registration interrupted.')
-      return replacement.attempt
-    }).finally(() => { if (!this.stopped && this.pushStatus.startsWith('Listener connected')) this.registrationStatus() })
+    return this.awaitRegistration(id, entry).finally(() => {
+      if (!this.stopped && this.pushStatus.startsWith('Listener connected')) this.registrationStatus()
+    })
+  }
+  private async awaitRegistration(id: string, entry: Registration) {
+    // A replacement can itself be superseded while we wait, on success or failure.
+    while (true) {
+      try { await entry.attempt }
+      catch (error) { if (this.registrations.get(id) === entry) throw error }
+      const latest = this.registrations.get(id)
+      if (this.stopped || !latest) throw new riot.ServiceError('Push registration interrupted.')
+      if (latest === entry) return
+      entry = latest
+    }
   }
   private registrationStatus() {
     const failures = [...this.registrations.values()].filter(entry => entry.failure)
