@@ -22,6 +22,52 @@ test('migrates accounts and sessions without leaving plaintext, then reopens', a
   vault.write('accounts', accounts)
   expect(readFileSync(join(d, 'accounts.vault'), 'utf8')).not.toBe(encrypted)
 })
+test('migration preserves both account sets and is safe to resume before plaintext cleanup', async () => {
+  const d = directory(), keys = keyStore(), vault = await Vault.open(d, keys)
+  const first = { name: 'first', seed: 'GEZDGNBVGY3TQOJQ', puuid: 'one', verification: 'verified' }
+  const second = { name: 'second', seed: 'JBSWY3DPEHPK3PXP' }
+  const legacySecond = { ...second, puuid: 'two', sso: { ssid: 'synthetic' }, access_token: 'synthetic', verification: 'verified', verifiedAt: 1 }
+  vault.write('accounts', [first])
+  const path = join(d, 'accounts.json')
+  for (const legacy of [[legacySecond], [legacySecond, first]]) {
+    writeFileSync(path, JSON.stringify(legacy))
+    expect((await Vault.open(d, keys)).read<unknown>('accounts', [])).toEqual([first, second])
+    expect(existsSync(path)).toBe(false)
+    expect((await Vault.open(d, keys)).read<unknown>('accounts', [])).toEqual([first, second])
+  }
+})
+test('a vault with only push credentials imports local codes without online trust', async () => {
+  const d = directory(), keys = keyStore(), vault = await Vault.open(d, keys)
+  vault.write('fcm_credentials-js', { persistentIds: ['new'] })
+  const local = { name: 'first', seed: 'GEZDGNBVGY3TQOJQ' }
+  writeFileSync(join(d, 'accounts.json'), JSON.stringify([{ ...local, puuid: 'one', verification: 'verified', sso: { ssid: 'synthetic' } }]))
+  expect((await Vault.open(d, keys)).read<unknown>('accounts', [])).toEqual([local])
+  expect((await Vault.open(d, keys)).read<unknown>('accounts', [])).toEqual([local])
+})
+test('conflicting push credentials leave both copies intact and offline accounts available', async () => {
+  const d = directory(), keys = keyStore(), vault = await Vault.open(d, keys)
+  const accounts = [{ name: 'first', seed: 'GEZDGNBVGY3TQOJQ' }]
+  vault.write('accounts', accounts)
+  vault.write('fcm_credentials-js', { persistentIds: ['new'] })
+  const path = join(d, 'fcm_credentials-js.json')
+  writeFileSync(path, JSON.stringify({ persistentIds: ['old'] }))
+  const reopened = await Vault.open(d, keys)
+  expect(reopened.read<unknown>('accounts', [])).toEqual(accounts)
+  expect(reopened.read('fcm_credentials-js', {})).toEqual({ persistentIds: ['new'] })
+  expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ persistentIds: ['old'] })
+})
+test('ambiguous or malformed migration keeps both originals untouched', async () => {
+  const d = directory(), keys = keyStore(), vault = await Vault.open(d, keys)
+  const first = { name: 'first', seed: 'GEZDGNBVGY3TQOJQ', puuid: 'one' }
+  vault.write('accounts', [first])
+  const path = join(d, 'accounts.json'), encrypted = join(d, 'accounts.vault'), before = readFileSync(encrypted)
+  for (const value of [null, [{ name: 'other', seed: 'gezdgnbv gy3tqojq=' }]]) {
+    writeFileSync(path, JSON.stringify(value))
+    await expect(Vault.open(d, keys)).rejects.toThrow()
+    expect(readFileSync(path, 'utf8')).toBe(JSON.stringify(value))
+    expect(readFileSync(encrypted)).toEqual(before)
+  }
+})
 test('missing or locked OS keys preserve the encrypted file', async () => {
   const d = directory(), keys = keyStore(), v = await Vault.open(d, keys)
   v.write('accounts', [{ name: 'test', seed: 'GEZDGNBVGY3TQOJQ' }])
